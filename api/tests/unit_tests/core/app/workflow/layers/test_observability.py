@@ -12,7 +12,7 @@ Test coverage:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from typing import Never, override
@@ -23,8 +23,8 @@ from opentelemetry.context import Context
 from opentelemetry.sdk.trace import Event as SpanEvent
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.trace import Link, Span, SpanKind, StatusCode, get_current_span
-from opentelemetry.util.types import Attributes, AttributeValue
+from opentelemetry.trace import Span, StatusCode, get_current_span
+from opentelemetry.util.types import AttributeValue
 
 from core.app.workflow.layers.observability import ObservabilityLayer
 from core.workflow.workflow_entry import WorkflowEntry
@@ -559,36 +559,40 @@ class TestObservabilityLayerExtraCases:
             assert layer._tracer is None
             assert "Failed to get OpenTelemetry tracer" in caplog.text
 
-        @pytest.mark.usefixtures("tracer_provider_with_memory_exporter")
         def test_node_runs_when_span_creation_fails(
             self,
             caplog: pytest.LogCaptureFixture,
             monkeypatch: pytest.MonkeyPatch,
             mock_start_node: MagicMock,
         ) -> None:
+            class _FailingSpanProcessor(SpanProcessor):
+                @override
+                def on_start(self, span: Span, parent_context: Context | None = None) -> None:
+                    _ = (span, parent_context)
+                    raise RuntimeError("start failed")
+
+                @override
+                def on_end(self, span: ReadableSpan) -> None:
+                    _ = span
+
+                @override
+                def shutdown(self) -> None:
+                    return None
+
+                @override
+                def force_flush(self, timeout_millis: int = 30000) -> bool:
+                    _ = timeout_millis
+                    return True
+
             monkeypatch.setenv("ENABLE_OTEL_FOR_INSTRUMENT", "true")
-            layer = ObservabilityLayer()
-            tracer = layer._tracer
-            assert tracer is not None
-
-            def _raise(
-                name: str,
-                context: Context | None = None,
-                kind: SpanKind = SpanKind.INTERNAL,
-                attributes: Attributes | None = None,
-                links: Sequence[Link] | None = None,
-                start_time: int | None = None,
-                record_exception: bool = True,
-                set_status_on_exception: bool = True,
-            ) -> Never:
-                _ = (name, context, kind, attributes, links, start_time, record_exception, set_status_on_exception)
-                raise RuntimeError("start failed")
-
-            monkeypatch.setattr(tracer, "start_span", _raise)
+            provider = TracerProvider()
+            provider.add_span_processor(_FailingSpanProcessor())
+            layer = ObservabilityLayer(tracer_factory=provider.get_tracer)
 
             with layer.node_run_context(mock_start_node):
                 node_executed = True
 
+            provider.shutdown()
             assert node_executed
             assert "start failed" in caplog.text
 
